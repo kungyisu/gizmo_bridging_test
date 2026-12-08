@@ -255,7 +255,7 @@ void do_the_cooling_for_particle(int i)
         CellP[i].InternalEnergyPred = CellP[i].InternalEnergy;
 #ifdef END_AT_OVERHEAT
         if(CellP[i].InternalEnergy> (END_AT_OVERHEAT)*C_LIGHT_CODE*C_LIGHT_CODE)
-        { printf("Likely weird temperature happened.\n");
+        { printf("Likely weird temperature happenen at time=%.17g ,time=%lld, ID=%llu, childID=%llu, hsml=%g, density=%g, position=(%5.4f,%5.4f,%5.4f),vel=(%g,%g,%g),internal energy=%g\n",All.Time,All.Ti_Current, P[i].ID,P[i].ID_child_number, P[i].KernelRadius, CellP[i].Density, P[i].Pos[0], P[i].Pos[1], P[i].Pos[2], P[i].Vel[0], P[i].Vel[1], P[i].Vel[2], CellP[i].InternalEnergy);        
         endrun(55551);
         }
 #endif

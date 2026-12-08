@@ -1875,11 +1875,11 @@ void read_parameter_file(char *fname)
 #endif
 #endif /* MAGNETIC */
 
-#ifdef SINK_WIND_SPAWN_SET_BFIELD_POLTOR
+#if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR) || defined(CHO_JET)
       strcpy(tag[nt], "Sink_spawn_injection_radius");
       addr[nt] = &All.Sink_spawn_injectionradius;
       id[nt++] = REAL;
-
+#ifdef SINK_WIND_SPAWN_SET_BFIELD_POLTOR
       strcpy(tag[nt], "Sink_spawn_poloidal_B");
       addr[nt] = &All.B_spawn_pol;
       id[nt++] = REAL;
@@ -1887,6 +1887,7 @@ void read_parameter_file(char *fname)
       strcpy(tag[nt], "Sink_spawn_toroidal_B");
       addr[nt] = &All.B_spawn_tor;
       id[nt++] = REAL;
+#endif      
 #endif
 #ifdef SINK_WIND_SPAWN_SET_JET_PRECESSION
       strcpy(tag[nt], "Sink_jet_precession_degree");

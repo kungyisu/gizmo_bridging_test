@@ -1041,11 +1041,15 @@ void density(void)
             if(P[i].Type == 0) {CellP[i].recent_refinement_flag = 0;} // reset this flag after density re-computation
             
         } // density_isactive(i)
-        
-#if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR) /* re-assign magnetic fields after getting the correct density for newly-spawned cells when these options are enabled */
-        if(P[i].Type==0) {if(P[i].ID==All.SpawnedWindCellID && CellP[i].IniDen<0) {CellP[i].IniDen=CellP[i].Density; int k; for(k=0;k<3;k++) {CellP[i].BPred[k]=CellP[i].B[k]=CellP[i].IniB[k]*(All.UnitMagneticField_in_gauss/UNIT_B_IN_GAUSS)*(P[i].Mass/(All.cf_a2inv*CellP[i].Density));}}}
+
+#if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR) || defined(CHO_JET)/* re-assign magnetic fields after getting the correct density for newly-spawned cells when these options are enabled */
+        if(P[i].Type==0) {if(P[i].ID==All.SpawnedWindCellID && CellP[i].IniDen<0)
+		{CellP[i].IniDen=CellP[i].Density;
+#if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR)
+	int k; for(k=0;k<3;k++) {CellP[i].BPred[k]=CellP[i].B[k]=CellP[i].IniB[k]*(All.UnitMagneticField_in_gauss/UNIT_B_IN_GAUSS)*(P[i].Mass/(All.cf_a2inv*CellP[i].Density));}
 #endif
-        
+		}}
+#endif        
     } // for(i = FirstActiveParticle; i >= 0; i = NextActiveParticle[i])
 
     /* collect some timing information */

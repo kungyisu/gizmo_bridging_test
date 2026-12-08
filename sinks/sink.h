@@ -17,6 +17,9 @@ extern struct sink_temp_particle_data       // sinkdata_topass
     MyIDType index;
     MyFloat Sink_SurroudingGasInternalEnergy;
     MyFloat Mgas_in_Kernel;
+#ifdef CHO_JET    
+    MyDouble Gas_CoolingRate_in_Kernel;
+#endif    
     MyFloat Mstar_in_Kernel;
     MyFloat Malt_in_Kernel;
     MyFloat Jgas_in_Kernel[3];

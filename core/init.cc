@@ -304,6 +304,12 @@ void init(void)
 #ifdef SPECIAL_POINT_WEIGHTED_MOTION
             P[i].Time_Of_Last_SmoothedVelUpdate = All.TimeBegin;
 #endif
+#ifdef GALSF_MERGER_STARCLUSTER_PARTICLES
+            if(P[i].Type == 4)
+	            {
+		     P[i].StarParticleEffectiveSize = All.ForceSoftening[4];
+		    }
+#endif
         }
 
 #if defined(INIT_STELLAR_METALS_AGES_DEFINED) && defined(GALSF)

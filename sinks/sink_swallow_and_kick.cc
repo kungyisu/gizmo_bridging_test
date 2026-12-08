@@ -765,7 +765,11 @@ double get_spawned_cell_launch_speed(int i)
 #if defined(SINK_RIAF_SUBEDDINGTON_MODEL) && !defined(CHO_JET)
     double Mdot_wind = P[i].Sink_Mdot_ROI - P[i].Sink_Mdot;
     if(Mdot_wind < 0) {return MIN_REAL_NUMBER;} // should be invalid
+#ifdef CHO_JET    
+    double mdot = P[i].Sink_Mdot / sink_eddington_mdot(P[i].Sink_Mass);
+#else    
     double mdot = P[i].Sink_Mdot / (P[i].Sink_Mass / (4.e7 / UNIT_TIME_IN_YR));
+#endif    
     double L_over_c = evaluate_sink_radiative_efficiency(P[i].Sink_Mdot,P[i].Sink_Mass,i) * P[i].Sink_Mdot * C_LIGHT_CODE;
     double Pdot_rad = 0.;
     if(mdot > 0.01) {Pdot_rad = L_over_c * DMIN(DMAX(mdot,1.),10.);}
@@ -797,9 +801,9 @@ double get_spawned_cell_launch_speed(int i)
 #endif
 #if defined(CHO_JET)
         double kappa_now = P[i].unspawned_wind_kappa/ P[i].unspawned_wind_mass;
-        double mdot = P[i].Sink_Mdot / (P[i].Sink_Mass / (5.e7/UNIT_TIME_IN_YR));
+        double mdot = P[i].Sink_Mdot / sink_eddington_mdot(P[i].Sink_Mass);
         double sink_eta= 0.38*pow(P[i].Sink_Spin,2)+0.011;
-        if (mdot>0.01) {sink_eta =sink_eta*pow(0.33,2); }
+        if ((mdot<1) && (mdot>0.01)) {sink_eta =sink_eta*pow(0.33,2); }
         v_magnitude= pow(sink_eta * kappa_now/(1-kappa_now) *2,0.5)*C_LIGHT_CODE;
 #endif
     return v_magnitude;
@@ -1066,44 +1070,82 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
 
 
 #ifdef CHO_JET
-    double which_bin=get_random_number(j+95+3*ThisTask);
-    double cos_theta_begin=-1;
-    double cos_theta_end  =1;
-    double cos_theta=0;
-    if (which_bin<0.20202210195590742)
-	   {
-            cos_theta_begin=cos(M_PI/180.);
-            cos_theta_end  =1.;
-	    cos_theta=cos_theta_begin + (cos_theta_end - cos_theta_begin) * get_random_number(j+995+2*ThisTask);
-            P[i].BH_tospawn_bin=cos_theta;
-	    mass_of_new_particle=mass_of_new_particle_default/10.;
-            }
-    else
-      {if (which_bin<0.1846226366399287+0.20202210195590742)
-	    {
-	    double random=get_random_number(j+995+2*ThisTask);
-            double theta = -0.0879404*pow(random,2) + 0.32324096*pow(random,1) +  0.52498031;
-	    cos_theta =cos(theta);
-            P[i].BH_tospawn_bin=cos_theta;
-	    mass_of_new_particle=mass_of_new_particle_default/3.;
-	    }
-       else
-       {if  (which_bin<0.12424966581442301+0.1846226366399287+0.20202210195590742)
-	      {
-	      double random=get_random_number(j+995+2*ThisTask);
-              double theta = -0.05638331*pow(random,2) + 0.29725648*pow(random,1) +  0.7651389;
-	      cos_theta =cos(theta);
-	      P[i].BH_tospawn_bin=cos_theta;
-	      mass_of_new_particle=mass_of_new_particle_default;
-	      }
-        else {
-	      double random=get_random_number(j+995+2*ThisTask);
-              double theta = -0.13670099*pow(random,2) + 0.66641489*pow(random,1) +  1.01412803;
-	      cos_theta=cos(theta);
-	      P[i].BH_tospawn_bin=cos_theta;
-              mass_of_new_particle=mass_of_new_particle_default;
-	     }
-      }}
+
+    struct CHOAngularProfile
+    {
+        double probability[3];    // Bin 0,1,2 probabilities; bin 3 = 1 - their sum
+        double mass_factor[4];    // Bin 0,1,2,3: raw particle mass / default mass
+        double theta_coeff[3][4]; // Bin 1,2,3: {a,b,c,d}, theta = a*r^3 + b*r^2 + c*r + d
+    };
+
+    static const CHOAngularProfile cho_profiles[5] = {
+        { // Spin 0.9 profile: 0.8 <= spin <= 1  , 15 45 60 90
+            {0.20467824008593938, 0.44272416715179513, 0.08986603915454217},
+            {0.1, 1./3., 1., 1.},
+            {{0.18670756, -0.45552278,  0.80877647,  0.24543692},
+             {-0.00129419, -0.01349312,  0.26022424,  0.78539816},
+             {0.05532992, -0.19530521,  0.67993654,  1.03083508}}
+        },
+        { // Spin 0.7 profile: 0.6 <= spin < 0.8
+            {0.2079556610138992, 0.4406498688377599, 0.09007457008288587},
+            {0.1, 1./3., 1., 1.},
+            {{0.20616066, -0.48148599,  0.81528657,  0.24543692},
+             {0.00188787, -0.02116999,  0.26471905,  0.78539816},
+             {0.0463214 , -0.16803005,  0.66166989,  1.03083508}}
+        },
+        { // Spin 0.5 profile: 0.4 <= spin < 0.6
+            {0.21018365086962515, 0.4421781678718277, 0.09626025125347043},
+            {0.1, 1./3., 1., 1.},
+            {{0.25894734, -0.62981143,  0.91082534,  0.24543692},
+             {-0.01300301,  0.00619733,  0.25224262,  0.78539816},
+             {-0.01379979, -0.03729046,  0.59105149,  1.03083508}}
+        },
+        { // Spin 0.3 profile: 0.2 <= spin < 0.4
+            {0.2677489665596007, 0.40801280761666275, 0.08607720348442136},
+            {0.1, 1./3., 1., 1.},
+            {{0.14231271, -0.37439007,  0.7720386 ,  0.24543692},
+             {0.00721417, -0.03454901,  0.27277178,  0.78539816},
+             {0.05228154, -0.14081951,  0.62849921,  1.03083508}}
+        },
+        { // Spin 0.1 profile: 0 <= spin < 0.2
+            {0.07520427368703228, 0.5608013722881925, 0.09836296436520128},
+            {0.1, 1./3., 1., 1.},
+            {{0.49641296, -1.01977005,  1.21058049,  0.09817477},
+             {0.01321274, -0.03593759,  0.26816178,  0.78539816},
+             {0.03942561, -0.13104659,  0.63158222,  1.03083508}}
+        }
+    };
+    // Select the spin profile.
+    int profile_index = 4;
+    if      (P[i].Sink_Spin >= 0.8) {profile_index = 0;}
+    else if (P[i].Sink_Spin >= 0.6) {profile_index = 1;}
+    else if (P[i].Sink_Spin >= 0.4) {profile_index = 2;}
+    else if (P[i].Sink_Spin >= 0.2) {profile_index = 3;}
+    const CHOAngularProfile &profile = cho_profiles[profile_index];
+
+    // Draw the angular bin and the uniform random variable within that bin.
+    double which_bin = get_random_number(j + 95 + 3*ThisTask);
+    double r = get_random_number(j + 995 + 2*ThisTask);
+    int angular_bin = 3;
+    if      (which_bin < profile.probability[0]) {angular_bin = 0;}
+    else if (which_bin < profile.probability[0] + profile.probability[1]) {angular_bin = 1;}
+    else if (which_bin < profile.probability[0] + profile.probability[1] + profile.probability[2]) {angular_bin = 2;}
+
+    double cos_theta;
+    if(angular_bin == 0) { // Uniform in cos(theta) within the innermost 1-degree cone
+        double cos_theta_min = cos(M_PI/180.);
+        cos_theta = cos_theta_min + (1. - cos_theta_min)*r;
+    } else { // Polynomial theta(r), in radians
+        const double *coeff = profile.theta_coeff[angular_bin - 1];
+        double theta = coeff[0]*pow(r, 3) +coeff[1]*pow(r, 2) + coeff[2]*r + coeff[3];
+        cos_theta = cos(theta);
+    }
+
+    P[i].BH_tospawn_bin = cos_theta;
+    mass_of_new_particle = mass_of_new_particle_default * profile.mass_factor[angular_bin];
+
+
+      
 #endif
 
        double internal_energy_code = All.Sink_outflow_temperature / (  0.59 * (5./3.-1.) * U_TO_TEMP_UNITS ); /* internal energy, determined by desired wind temperature (assume fully ionized primordial gas with gamma=5/3) */
@@ -1111,6 +1153,116 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
         internal_energy_code = 0.01 * (0.5*v_magnitude_physical*v_magnitude_physical); /* set to be 1% of the kinetic energy of the ejecta, here */
 #endif
 #ifdef CHO_JET
+           struct CHOFeedbackProfile
+    {
+        double cone_angle_deg;
+        double cone_velocity_factor;
+        double cone_thermal_factor;
+        double velocity_coeff[7];   // {a6,a5,a4,a3,a2,a1,a0}
+        double thermal_coeff[7];    // {a6,a5,a4,a3,a2,a1,a0}
+        double mass_norm_coeff[16]; // {a0,a1,...,a15}, polynomial in z = log10(x0)
+    };
+
+    static const CHOFeedbackProfile cho_feedback_profiles[5] = {
+        { // Spin 0.9 profile
+            14.06249973, 2.865383882426916, 2.3184755375384314,
+            {-23.50778929,  73.94564888,  -82.99208699,  43.01697984, -10.24939728,   1.03929545,   0.13154519},
+            {-44.43455087,  124.83752943, -129.59970823, 63.02184068, -14.20124267,   1.41543792,   0.18928744},
+            {
+             1.70527277717952064e-01, -7.42717913115246819e-01, 1.19534755297920925e+00, 3.04996798027978633e-01,
+             -1.92957109248452263e+00, -1.97183737878994614e+00, 4.89257703144682310e-01, 6.01862183464112910e+00,
+             6.60755897545645965e+00, -1.94555082856777517e+00, -8.84867941946282954e+00, -7.57775396822063119e+00,
+             -3.29903905924169338e+00, -8.07938678458692605e-01, -1.06153764017746469e-01, -5.84194456099952023e-03
+            }
+        },
+        { // Spin 0.7 profile
+            14.06249973, 2.873677159665594, 2.4937627401350837,
+            {81.58290645117991, -203.5271508222676, 191.93163897290526, -85.28303611757444, 18.71730160346304, -1.7543010976211857, 0.20172079167353568},
+            {59.54583667,       -158.95615403,      162.21634534,       -78.2423199,        18.44379709,       -1.75411373,         0.2787288 },
+            {
+             1.74054990765160511e-01, -7.58322341243952702e-01, 1.15496667466853720e+00, 5.42986031894589605e-01,
+            -1.86406291331353269e+00, -2.85724878283465777e+00, 2.21200441980325735e-01, 7.42918396030364558e+00,
+             7.64369303724003046e+00, -2.53269992743817518e+00, -9.92699819493324043e+00, -8.16744835590770180e+00,
+            -3.46166773385537363e+00, -8.31133793060874093e-01, -1.07570744084831416e-01, -5.85222388626407530e-03
+            }
+        },
+        { // Spin 0.5 profile
+            14.06249973, 1.8241404091555107, 1.7461085950771895,
+            {-162.03419899043885, 463.6539745003455, -493.6941080127931, 243.8109235845087, -55.496287931321405, 5.107498069890787, 0.13414852963536014},
+            {-60.1672752,         180.16753978,      -199.84704096,      102.20661065,      -23.57037293,        2.3533433,         0.21426795},
+            {
+             1.69389055177938230e-01, -7.51760578166676185e-01, 1.53967179953412181e+00, -9.35988738650300411e-01,
+            -3.36927660393905892e+00, 4.67630676302671322e+00, 6.66100485494041816e+00, -6.24906416874368098e+00,
+            -1.14007122100697273e+01, -1.01498117485132333e+00, 7.73338889100182669e+00, 6.93383085957534107e+00,
+             2.94053508955273912e+00, 6.94874444427168503e-01, 8.82511413941631795e-02, 4.71396257986068674e-03
+            }
+        },
+        { // Spin 0.3 profile
+            14.06249973, 1.6476351413704764, 1.6145525528082922,
+            {-43.19710636, 104.85133268, -86.23970669,  27.639743,   -1.83295041,  -0.15532296,   0.22695253},
+            {-29.94826658,  80.59167169, -78.49276959,  34.31151648, -5.91557278,   0.39728734,   0.29659014},
+            {
+             1.79611095976698554e-01, -8.01861460314034935e-01, 1.64609957523366290e+00, -8.17877673014587137e-01,
+            -3.95247142838898435e+00, 4.27551535242255021e+00, 7.72052268577169176e+00, -4.78570135986978329e+00,
+            -1.13270103478529993e+01, -2.40120250973174620e+00, 6.11777336638414049e+00, 5.95754680329504449e+00,
+             2.58409775685417165e+00, 6.16257358476610673e-01, 7.86205744427980607e-02, 4.21127582031646883e-03
+            }
+        },
+        { // Spin 0.1 profile
+            5.62499973, 1.1502623391787132, 1.1506680971369057,
+            { 0,          -22.43430449,  59.39840399, -55.93724604,  22.01552776, -2.67437829,   0.46779987},
+            { 7.52573285,  -9.45459178,  -2.28236427,   5.63136092,  -1.21166374,  0.41269971,   0.44090619},
+            {
+             2.04455828553883556e-01, -1.08836675453587794e+00, 2.72830963449841590e+00, -4.97580095334372974e-01,
+            -9.95016994045563052e+00, 4.28992498813714818e+00, 2.12845197035592051e+01, 4.73805025794824530e-01,
+            -2.36084767365805419e+01, -1.41240893651086434e+01, 4.91922407073950652e+00, 9.16392321371568030e+00,
+             4.61286936655936763e+00, 1.17770000273243181e+00, 1.55883413783516334e-01, 8.52421839461034447e-03
+            }
+        }
+    };
+
+    const CHOFeedbackProfile &feedback_profile = cho_feedback_profiles[profile_index];
+    double cho_mu = P[i].BH_tospawn_bin;
+    double vel_fac, th_fac;
+    if(cho_mu > cos(feedback_profile.cone_angle_deg*M_PI/180.)) {
+        vel_fac = feedback_profile.cone_velocity_factor;
+        th_fac = feedback_profile.cone_thermal_factor;
+    } else {
+        vel_fac = 0.;
+        th_fac = 0.;
+        for(int kcoeff = 0; kcoeff < 7; kcoeff++) {
+            vel_fac += feedback_profile.velocity_coeff[kcoeff] * pow(cho_mu, 6 - kcoeff);
+            th_fac += feedback_profile.thermal_coeff[kcoeff] * pow(cho_mu, 6 - kcoeff);
+        }
+    }
+    v_magnitude_physical = v_magnitude_physical_default * vel_fac;
+    internal_energy_code = pow(v_magnitude_physical_default * th_fac, 2)/2.;
+
+    // Apply velocity caps and their mass/thermal corrections.
+    if(v_magnitude_physical > 0.3*C_LIGHT_CODE) {
+        mass_of_new_particle *= pow(v_magnitude_physical/(0.3*C_LIGHT_CODE), 2);
+        internal_energy_code *= pow(v_magnitude_physical/(0.3*C_LIGHT_CODE), -2);
+        v_magnitude_physical = 0.3*C_LIGHT_CODE;
+    }
+    if(v_magnitude_physical < C_LIGHT_CODE/1000.) {
+        mass_of_new_particle *= pow(v_magnitude_physical/(C_LIGHT_CODE/1000.), 2);
+        internal_energy_code *= pow(v_magnitude_physical/(C_LIGHT_CODE/1000.), -2);
+        v_magnitude_physical = C_LIGHT_CODE/1000.;
+    }
+
+    // Apply this spin profile's mass normalization.
+    double x0 = v_magnitude_physical_default / C_LIGHT_CODE;
+    double z = log10(x0);
+    double cho_mass_norm = 0.;
+    for(int kcoeff = 0; kcoeff < 16; kcoeff++) {
+        cho_mass_norm += feedback_profile.mass_norm_coeff[kcoeff] * pow(z, kcoeff);
+    }
+    mass_of_new_particle *= cho_mass_norm;
+
+
+
+
+/*
        if (P[i].BH_tospawn_bin>cos(M_PI/6.))
        {v_magnitude_physical   = v_magnitude_physical_default*3.8889609459693912;
         internal_energy_code   = pow(v_magnitude_physical_default*3.47478504806882,2)/2.;
@@ -1121,6 +1273,9 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
         v_magnitude_physical   = v_magnitude_physical_default*vel_fac;
         internal_energy_code   = pow(v_magnitude_physical_default*th_fac,2)/2.;
             }
+
+
+            
        if (v_magnitude_physical>0.3*C_LIGHT_CODE)
         {mass_of_new_particle=mass_of_new_particle*pow(v_magnitude_physical/(0.3*C_LIGHT_CODE),2);
         internal_energy_code = internal_energy_code *pow(v_magnitude_physical/(0.3*C_LIGHT_CODE),-2);
@@ -1150,7 +1305,7 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
   - 9.22144314345098581e-02 * pow(z, 14)
   - 4.95898408390677958e-03 * pow(z, 15);
 
-      mass_of_new_particle *= cho_mass_norm;
+      mass_of_new_particle *= cho_mass_norm; */
     if((j - (NumPart + num_already_spawned)) % 2)
      {
     P[i].BH_tospawn_bin = BH_tospawn_bin_prev;
@@ -1295,7 +1450,7 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
 #endif
 #endif
         /* note, if you want to use this routine to inject magnetic flux or cosmic rays, do this below */
-#if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR)
+#if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR) || defined(CHO_JET)
         CellP[j].IniDen = -1. * CellP[j].Density; /* this is essentially acting like a bitflag, to signal to the code that the density needs to be recalculated because a spawn event just occurred */
 #endif
 #ifdef MAGNETIC   //set magnetic field

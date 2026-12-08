@@ -409,7 +409,7 @@ void do_the_kick(int i, integertime tstart, integertime tend, integertime tcurre
        for(j=0; j<3; j++) {v2 += P[i].Vel[j]*P[i].Vel[j];}
        double vmax_code = vmax * All.cf_atime;
        if(v2 > vmax_code*vmax_code)
-       {printf("Likely weird velocity happened.");
+       {printf("Likely weird velocity happened at time=%.17g ,time=%lld, ID=%llu, childID=%llu, hsml=%g, density=%g, position=(%5.4f,%5.4f,%5.4f),vel=(%g,%g,%g), internal energy=%g\n",All.Time, All.Ti_Current, P[i].ID,P[i].ID_child_number, P[i].KernelRadius, CellP[i].Density, P[i].Pos[0], P[i].Pos[1], P[i].Pos[2], P[i].Vel[0], P[i].Vel[1], P[i].Vel[2], CellP[i].InternalEnergy);       
         endrun(55552);
        }
 #endif

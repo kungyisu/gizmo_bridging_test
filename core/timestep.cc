@@ -1045,9 +1045,31 @@ integertime get_timestep(int p,		/*!< particle index */
 #endif
 #endif
     } // if(P[p].Type == 5)
+#if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR) || defined(CHO_JET)/* KYSu: here for de-bugging jet injection model right now */
+    if(P[p].Type == 5)
+{
+    if(dt > All.Sink_spawn_injectionradius/All.Sink_outflow_velocity &&
+       All.Sink_spawn_injectionradius > 0 &&
+       All.Sink_outflow_velocity > 0)
+    {
+        dt = All.Sink_spawn_injectionradius/All.Sink_outflow_velocity;
+    }
+}
 
-#if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR) /* KYSu: here for de-bugging jet injection model right now */
-    if((P[p].Type==5) || (P[p].Type==0 && P[p].ID==All.SpawnedWindCellID && CellP[p].IniDen<0)) {if(dt>All.Sink_spawn_injectionradius/All.Sink_outflow_velocity && All.Sink_spawn_injectionradius>0 && All.Sink_outflow_velocity>0) {dt=All.Sink_spawn_injectionradius/All.Sink_outflow_velocity;}}
+if(P[p].Type == 0 && P[p].ID == All.SpawnedWindCellID && CellP[p].IniDen < 0)
+{
+    double v_spawn = sqrt(P[p].Vel[0]*P[p].Vel[0] +
+                          P[p].Vel[1]*P[p].Vel[1] +
+                          P[p].Vel[2]*P[p].Vel[2]) / All.cf_atime;
+
+    if(dt > All.Sink_spawn_injectionradius/v_spawn &&
+       All.Sink_spawn_injectionradius > 0 &&
+       v_spawn > 0 &&
+       isfinite(v_spawn))
+    {
+        dt = All.Sink_spawn_injectionradius/v_spawn;
+    }
+}
 #endif
 #endif // SINK_PARTICLES
     
@@ -1104,8 +1126,9 @@ integertime get_timestep(int p,		/*!< particle index */
 
     ti_step = (integertime) (dt / All.Timebase_interval);
 #ifdef CHO_JET
-    if((P[p].Type == 5)&& (ti_step>2*ti_step_old)) ti_step=(integertime)(2*ti_step_old);
-#endif
+    if((P[p].Type == 5)&& (ti_step>2*ti_step_old) && (ti_step_old > 0)) ti_step=(integertime)(2*ti_step_old);
+    if(P[p].Type==0 && P[p].ID==All.SpawnedWindCellID && CellP[p].IniDen<0 && ti_step>ti_step_old && ti_step_old > 0) ti_step=(integertime)(ti_step_old);
+#endif    
 #ifndef STOP_WHEN_BELOW_MINTIMESTEP
     if(ti_step<=1) ti_step=2;
 #endif

@@ -247,7 +247,7 @@
 #ifndef END_AT_OVERHEAT
 #define END_AT_OVERHEAT (0.5)
 #endif
-
+#define OUTPUT_COOLRATE_DETAIL
 #ifndef SINK_WIND_SPAWN
 #define SINK_WIND_SPAWN (2)
 #endif

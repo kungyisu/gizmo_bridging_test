@@ -66,6 +66,9 @@ static inline void INPUTFUNCTION_NAME(struct INPUT_STRUCT_NAME *in, int i, int l
 struct OUTPUT_STRUCT_NAME
 { /* define variables below as e.g. "double X;" */
 MyFloat Sink_SurroudingGasInternalEnergy, Mgas_in_Kernel, Mstar_in_Kernel, Malt_in_Kernel;
+#ifdef CHO_JET
+MyDouble Gas_CoolingRate_in_Kernel;
+#endif
 MyFloat Jgas_in_Kernel[3], Jstar_in_Kernel[3], Jalt_in_Kernel[3]; // mass/angular momentum for GAS/STAR/TOTAL components computed always now
 #ifdef SINK_REPOSITION_ON_POTMIN
     MyFloat DF_rms_vel, DF_mean_vel[3], DF_mmax_particles;
@@ -100,6 +103,9 @@ static inline void OUTPUTFUNCTION_NAME(struct OUTPUT_STRUCT_NAME *out, int i, in
     int target = P[i].IndexMapToTempStruc, k=0;
     ASSIGN_ADD(SinkTempInfo[target].Sink_SurroudingGasInternalEnergy,out->Sink_SurroudingGasInternalEnergy,mode);
     ASSIGN_ADD(SinkTempInfo[target].Mgas_in_Kernel,out->Mgas_in_Kernel,mode);
+#ifdef CHO_JET    
+    ASSIGN_ADD(SinkTempInfo[target].Gas_CoolingRate_in_Kernel,out->Gas_CoolingRate_in_Kernel,mode);
+#endif    
     ASSIGN_ADD(SinkTempInfo[target].Mstar_in_Kernel,out->Mstar_in_Kernel,mode);
     ASSIGN_ADD(SinkTempInfo[target].Malt_in_Kernel,out->Malt_in_Kernel,mode);
     for(k=0;k<3;k++) {ASSIGN_ADD(SinkTempInfo[target].Jgas_in_Kernel[k],out->Jgas_in_Kernel[k],mode);}
@@ -208,6 +214,11 @@ int sink_environment_evaluate(int target, int mode, int *exportflag, int *export
                         /* we found gas in BH's kernel */
                         out.Mgas_in_Kernel += wt;
                         out.Sink_SurroudingGasInternalEnergy += wt*CellP[j].InternalEnergy;
+#ifdef CHO_JET
+                            double rho_cgs = CellP[j].Density * All.cf_a3inv * UNIT_DENSITY_IN_CGS;
+                            double nHcgs = HYDROGEN_MASSFRAC * rho_cgs / PROTONMASS_CGS;
+                            out.Gas_CoolingRate_in_Kernel += wt * (nHcgs*nHcgs / rho_cgs) * CellP[j].CoolingRate * (UNIT_TIME_IN_CGS / UNIT_SPECEGY_IN_CGS);
+#endif
                         out.Jgas_in_Kernel[0] += wt*(dP[1]*dv[2] - dP[2]*dv[1]); out.Jgas_in_Kernel[1] += wt*(dP[2]*dv[0] - dP[0]*dv[2]); out.Jgas_in_Kernel[2] += wt*(dP[0]*dv[1] - dP[1]*dv[0]);
 #if defined(SINK_OUTPUT_MOREINFO)
                         out.Sfr_in_Kernel += CellP[j].Sfr;
