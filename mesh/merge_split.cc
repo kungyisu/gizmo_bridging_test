@@ -10,6 +10,8 @@
 #include <signal.h>
 #include <gsl/gsl_rng.h>
 #include <gsl/gsl_eigen.h>
+#include <vector>
+#include <set>
 
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
@@ -27,7 +29,63 @@
 
 #ifdef SINK_WIND_SPAWN
 #define MASS_THRESHOLD_FOR_WINDPROMO(i) (DMAX(5.*target_mass_for_wind_spawning(i),0.25*All.MaxMassForParticleSplit))
-#endif /* define a mass threshold for this model above which a 'hyper-element' has accreted enough to be treated as 'normal' */
+#ifndef SINK_SPAWN_MERGE_MAX_THERMAL_CONTRAST
+#define SINK_SPAWN_MERGE_MAX_THERMAL_CONTRAST (1.0)
+#endif
+#ifndef MERGE_SPLIT_MAX_KINETIC_DISSIPATION_FRACTION
+#define MERGE_SPLIT_MAX_KINETIC_DISSIPATION_FRACTION (0.5)
+#endif
+#ifdef MERGE_SPLIT_LIMIT_KINETIC_DISSIPATION
+static double merge_kinetic_dissipation_fraction(int i, int j)
+{
+    double mi = P[i].Mass, mj = P[j].Mass;
+    if((mi <= 0) || (mj <= 0)) {return 0;}
+    double dv2 = 0;
+    for(int k=0; k<3; k++) {
+        double dv = P[i].Vel[k] - P[j].Vel[k];
+        dv2 += dv*dv;
+    }
+    double ke_com = 0.5 * (mi*mj/(mi+mj)) * dv2 * All.cf_a2inv;
+    if(!(ke_com > 0)) {return 0;}
+    int l = (mi <= mj) ? i : j;
+    double m_l = (mi <= mj) ? mi : mj;
+    double vA_l = Get_Gas_Alfven_speed_i(l);
+    double e_light = m_l * (CellP[l].InternalEnergyPred + 0.5*vA_l*vA_l);
+    if(!(e_light > 0)) {return 1;}
+    return ke_com / (ke_com + e_light);
+}
+#endif
+#endif
+
+static void merge_split_merged_position(int i, int j, double pos[3])
+{
+    double wt_j = P[j].Mass / (P[j].Mass + P[i].Mass);
+    double dp[3];
+    for(int k=0; k<3; k++) {dp[k] = P[j].Pos[k] - P[i].Pos[k];}
+    NEAREST_XYZ(dp[0],dp[1],dp[2],-1);
+    for(int k=0; k<3; k++) {pos[k] = P[i].Pos[k] + wt_j*dp[k];}
+}
+
+static void merge_split_wrap_position(double pos[3])
+{
+#ifdef BOX_PERIODIC
+    const double boxsize[3] = {boxSize_X, boxSize_Y, boxSize_Z};
+    for(int k=0; k<3; k++) {
+        while(pos[k] < 0) {
+            pos[k] += boxsize[k];
+#if defined(BOX_SHEARING) && (BOX_SHEARING > 1)
+            if(k == 0) {pos[BOX_SHEARING_PHI_COORDINATE] -= Shearing_Box_Pos_Offset;}
+#endif
+        }
+        while(pos[k] >= boxsize[k]) {
+            pos[k] -= boxsize[k];
+#if defined(BOX_SHEARING) && (BOX_SHEARING > 1)
+            if(k == 0) {pos[BOX_SHEARING_PHI_COORDINATE] += Shearing_Box_Pos_Offset;}
+#endif
+        }
+    }
+#endif
+}
 
 
 /*! Here we can insert any desired criteria for particle mergers: by default, this will occur
@@ -35,7 +93,7 @@
 int does_particle_need_to_be_merged(int i)
 {
     if(P[i].Mass <= 0) {return 0;}
-#ifdef PREVENT_PARTICLE_MERGE_SPLIT
+#if defined(PREVENT_PARTICLE_MERGE_SPLIT) || defined(PREVENT_PARTICLE_MERGE)
     return 0;
 #else
     if(P[i].Type==0) {if(CellP[i].recent_refinement_flag==1) return 0;}
@@ -275,10 +333,14 @@ void merge_and_split_particles(void)
     struct flags_merg_split {
         int flag; // 0 for nothing, -1 for clipping, 1 for merging, 2 for splitting, and 3 marked as merged
         int target_index;
+        int kind;
+        double r_nearest;
+        double merged_position[3];
     } *Ptmp;
 
     int target_for_merger,dummy=0,numngb_inbox,startnode,i,j,n; double threshold_val;
-    int n_particles_merged,n_particles_split,n_particles_gas_split,MPI_n_particles_merged,MPI_n_particles_split,MPI_n_particles_gas_split;
+    int n_particles_merged,n_particles_split,n_particles_gas_split;
+    long long MPI_n_particles_merged,MPI_n_particles_split,MPI_n_particles_gas_split;
     Ngblist = (int *) mymalloc("Ngblist",NumPart * sizeof(int));
     Gas_split=0; n_particles_merged=0; n_particles_split=0; n_particles_gas_split=0; MPI_n_particles_merged=0; MPI_n_particles_split=0; MPI_n_particles_gas_split=0;
     Ptmp = (struct flags_merg_split *) mymalloc("Ptmp", NumPart * sizeof(struct flags_merg_split));
@@ -287,10 +349,44 @@ void merge_and_split_particles(void)
     for (i = 0; i < NumPart; i++) {
       Ptmp[i].flag = 0;
       Ptmp[i].target_index = -1;
+      Ptmp[i].kind = 0;
+      Ptmp[i].r_nearest = 0;
     }
 
-    for (i = 0; i < NumPart; i++)
+    std::vector<int> ms_sources;
+    std::vector<int> ms_flagged;
+    for(int b=0; b<TIMEBINS; b++) {
+        if(!TimeBinActive[b]) {continue;}
+        for(int ip=FirstInTimeBin[b]; ip>=0; ip=NextInTimeBin[ip]) {
+            if(P[ip].Mass <= 0 || !(P[ip].KernelRadius > 0)) {continue;}
+#ifdef GALSF
+            if(P[ip].Type != 0 && P[ip].Type != 4) {continue;}
+#else
+            if(P[ip].Type != 0) {continue;}
+#endif
+            if(does_particle_need_to_be_merged(ip)) {Ptmp[ip].kind = 1;}
+            else if(does_particle_need_to_be_split(ip)) {Ptmp[ip].kind = 2;}
+            else {continue;}
+            ms_sources.push_back(ip);
+        }
+    }
+    struct merge_position_less {
+        const flags_merg_split *data;
+        explicit merge_position_less(const flags_merg_split *p) : data(p) {}
+        bool operator()(int a, int b) const {
+            for(int k=0; k<3; k++) {
+                if(data[a].merged_position[k] < data[b].merged_position[k]) {return true;}
+                if(data[b].merged_position[k] < data[a].merged_position[k]) {return false;}
+            }
+            return false;
+        }
+    };
+    std::set<int, merge_position_less> merged_positions((merge_position_less(Ptmp)));
+
+    for(size_t aa=0; aa<ms_sources.size(); aa++)
     {
+        i = ms_sources[aa];
+        if(Ptmp[i].flag != 0) {continue;}
         int Pi_BITFLAG = (1 << (int)P[i].Type); // bitflag for particles of type matching "i", used for restricting neighbor search
         if (P[i].Mass <= 0) continue;
 #if defined(GALSF)
@@ -300,7 +396,7 @@ void merge_and_split_particles(void)
 #endif
         {
             /* we have a gas [or eligible star] particle, ask if it needs to be merged */
-            if(does_particle_need_to_be_merged(i))
+            if(Ptmp[i].kind == 1)
             {
                 /* if merging: do a neighbor loop ON THE SAME DOMAIN to determine the target */
                 startnode=All.MaxPart;
@@ -309,82 +405,152 @@ void merge_and_split_particles(void)
                 {
                     target_for_merger = -1;
                     threshold_val = MAX_REAL_NUMBER;
-                    for(n=0; n<numngb_inbox; n++) /* loop over neighbors */
+                    double h2_src = P[i].KernelRadius * P[i].KernelRadius;
+#ifdef SINK_WIND_SPAWN
+                    int is_spawned_i = (P[i].Type == 0 && P[i].ID == All.SpawnedWindCellID);
+#ifdef SINK_SPAWN_MERGE_WHEN_AMBIENT
+                    double v_ambient[3] = {0,0,0}, cs_ambient = 0, lnu_ambient = 0, m_ambient = 0;
+                    if(is_spawned_i) {
+                        for(int na=0; na<numngb_inbox; na++) {
+                            int ja = Ngblist[na];
+                            if(ja < 0 || ja >= NumPart || ja == i) {continue;}
+                            if(P[ja].Type != 0 || !(P[ja].Mass > 0) || P[ja].ID == All.SpawnedWindCellID) {continue;}
+                            double da[3], r2a = 0;
+                            for(int k=0; k<3; k++) {da[k] = P[i].Pos[k] - P[ja].Pos[k];}
+                            NEAREST_XYZ(da[0],da[1],da[2],-1);
+                            for(int k=0; k<3; k++) {r2a += da[k]*da[k];}
+                            if(r2a >= h2_src) {continue;}
+                            double w = P[ja].Mass;
+                            for(int k=0; k<3; k++) {v_ambient[k] += w*P[ja].Vel[k];}
+                            cs_ambient += w*Get_Gas_effective_soundspeed_i(ja);
+                            lnu_ambient += w*log(DMAX(CellP[ja].InternalEnergyPred, MIN_REAL_NUMBER));
+                            m_ambient += w;
+                        }
+                        if(m_ambient > 0) {
+                            for(int k=0; k<3; k++) {v_ambient[k] /= m_ambient;}
+                            cs_ambient /= m_ambient;
+                            lnu_ambient /= m_ambient;
+                        }
+                    }
+#endif
+#endif
+                    for(n=0; n<numngb_inbox; n++)
                     {
-                        j = Ngblist[n]; double m_eff = P[j].Mass; int do_allow_merger = 0; // boolean flag to check
-                        if((P[j].Mass >= P[i].Mass) && (P[i].Mass+P[j].Mass < All.MaxMassForParticleSplit)) {do_allow_merger = 1;}
+                        j = Ngblist[n];
+                        if(j < 0 || j >= NumPart || P[j].Type != P[i].Type) {continue;}
+                        double dpos[3], r2 = 0;
+                        for(int k=0; k<3; k++) {dpos[k] = P[i].Pos[k] - P[j].Pos[k];}
+                        NEAREST_XYZ(dpos[0],dpos[1],dpos[2],-1);
+                        for(int k=0; k<3; k++) {r2 += dpos[k]*dpos[k];}
+                        if(r2 >= h2_src) {continue;}
+                        double m_eff = P[j].Mass;
+                        int do_allow_merger = 0;
+                        if(P[j].Mass >= P[i].Mass && P[i].Mass+P[j].Mass < All.MaxMassForParticleSplit) {do_allow_merger = 1;}
 #ifdef GALSF_MERGER_STARCLUSTER_PARTICLES
                         if(P[i].Type==4 && P[j].Type==4) {m_eff=evaluate_starstar_merger_for_starcluster_particle_pair(i,j); if(m_eff<=0) {do_allow_merger=0;} else {do_allow_merger=1;}}
 #endif
 #ifdef SINK_WIND_SPAWN
-                        if(P[i].ID==All.SpawnedWindCellID && P[i].Type==0)
-                        {
-                            if(P[i].Mass>=MASS_THRESHOLD_FOR_WINDPROMO(i))
-                            {
-                                if((P[j].ID != All.SpawnedWindCellID) || (P[j].Mass >= MASS_THRESHOLD_FOR_WINDPROMO(j))) {do_allow_merger *= 1;} else {do_allow_merger = 0;}
+                        if(is_spawned_i) {
+                            if(P[i].Mass >= MASS_THRESHOLD_FOR_WINDPROMO(i)) {
+                                if(P[j].ID != All.SpawnedWindCellID || P[j].Mass >= MASS_THRESHOLD_FOR_WINDPROMO(j)) {do_allow_merger *= 1;}
+                                else {do_allow_merger = 0;}
                             } else if(do_allow_merger) {
-                                double v2_tmp=0,vr_tmp=0; int ktmp=0; for(ktmp=0;ktmp<3;ktmp++) {v2_tmp+=(P[i].Vel[ktmp]-P[j].Vel[ktmp])*(P[i].Vel[ktmp]-P[j].Vel[ktmp]); vr_tmp+=(P[i].Vel[ktmp]-P[j].Vel[ktmp])*(P[i].Pos[ktmp]-P[j].Pos[ktmp]);}
+                                double v2_tmp = 0, vr_tmp = 0;
+                                for(int k=0; k<3; k++) {
+                                    double dv = P[i].Vel[k] - P[j].Vel[k];
+                                    v2_tmp += dv*dv;
+                                    vr_tmp += dv*dpos[k];
+                                }
                                 if(vr_tmp > 0) {do_allow_merger = 0;}
-                                if(v2_tmp > 0) {v2_tmp=sqrt(v2_tmp*All.cf_a2inv);} else {v2_tmp=0;}
-                                if(v2_tmp >  DMIN(Get_Gas_effective_soundspeed_i(i),Get_Gas_effective_soundspeed_i(j))) {do_allow_merger = 0;}
+                                if(v2_tmp > 0) {v2_tmp = sqrt(v2_tmp*All.cf_a2inv);} else {v2_tmp = 0;}
+                                if(v2_tmp > DMIN(Get_Gas_effective_soundspeed_i(i),Get_Gas_effective_soundspeed_i(j))) {do_allow_merger = 0;}
 #if defined(CHO_JET)
                                 if(P[j].ID == All.SpawnedWindCellID) {do_allow_merger = 0;}
 #endif
-#if !defined(SINK_RIAF_SUBEDDINGTON_MODEL) && !defined(SINGLE_STAR_SINK_DYNAMICS) /* if spawning a lot of these, don't want to restrict this so much */
-                                if(P[j].ID == All.SpawnedWindCellID) {do_allow_merger = 0;} // wind particles can't intermerge
+#if !defined(SINK_RIAF_SUBEDDINGTON_MODEL) && !defined(SINGLE_STAR_SINK_DYNAMICS)
+                                if(P[j].ID == All.SpawnedWindCellID) {do_allow_merger = 0;}
 #if !defined(SINGLE_STAR_FB_JETS) && !defined(SINGLE_STAR_FB_WINDS)
-                                if((v2_tmp > 0.25*All.Sink_outflow_velocity) && (v2_tmp > 0.9*Get_Gas_effective_soundspeed_i(j))) {do_allow_merger=0;}
+                                if(v2_tmp > 0.25*All.Sink_outflow_velocity && v2_tmp > 0.9*Get_Gas_effective_soundspeed_i(j)) {do_allow_merger = 0;}
 #endif
 #endif
                             }
                         }
 #ifdef SINK_RIAF_SUBEDDINGTON_MODEL
-                        /* recall 'i' was already flagged to merge; for this module can get in a timestep trap when BH surrounded only by spawns, keep waking each other up and driving down; put a timestep 'escape' clause explicitly in here -- can tune timestep for different problems of course */
                         if(P[i].Type==0 && P[j].Type==0) {
-                            if((P[j].Mass >= P[i].Mass) && (P[i].Mass+P[j].Mass < All.MaxMassForParticleSplit)) {
-                                double dti = GET_PARTICLE_TIMESTEP_IN_PHYSICAL(i), dtj=GET_PARTICLE_TIMESTEP_IN_PHYSICAL(j);
-                                double dt0 = 1.e-7;
-                                if(dti<dt0 || dtj<dt0) {do_allow_merger = 1;}
-                            }}
+                            if(P[j].Mass >= P[i].Mass && P[i].Mass+P[j].Mass < All.MaxMassForParticleSplit) {
+                                double dti = GET_PARTICLE_TIMESTEP_IN_PHYSICAL(i), dtj = GET_PARTICLE_TIMESTEP_IN_PHYSICAL(j);
+                                if(dti < 1.e-7 || dtj < 1.e-7) {do_allow_merger = 1;}
+                            }
+                        }
 #endif
-                        if(P[j].ID==All.SpawnedWindCellID && P[j].Type==0) {m_eff *= 1.0e10;} /* boost this enough to ensure the spawned element will never chosen if 'real' candidate exists */
+                        if(P[j].ID==All.SpawnedWindCellID && P[j].Type==0) {m_eff *= 1.0e10;}
+#ifdef SINK_SPAWN_NO_MERGE
+                        if(is_spawned_i || (P[j].Type==0 && P[j].ID==All.SpawnedWindCellID)) {do_allow_merger = 0;}
 #endif
-                        /* make sure we're not taking the same particle (and that its available to be merged into)! and that its the least-massive available candidate for merging onto */
-                        if((j<0)||(j==i)||(P[j].Type!=P[i].Type)||(P[j].Mass<=0)||(Ptmp[j].flag!=0)||(m_eff>=threshold_val)) {do_allow_merger=0;}
-                        if(do_allow_merger) {threshold_val=m_eff; target_for_merger=j;} /* tell the code this can be merged! */
+#ifdef SINK_SPAWN_MERGE_WHEN_AMBIENT
+                        if(is_spawned_i && do_allow_merger) {
+                            if(P[j].ID == All.SpawnedWindCellID) {do_allow_merger = 0;}
+                            else if(!(m_ambient > 0)) {do_allow_merger = 0;}
+                            else {
+                                double dv2a = 0;
+                                for(int k=0; k<3; k++) {double dv = P[i].Vel[k]-v_ambient[k]; dv2a += dv*dv;}
+                                if(sqrt(dv2a)*sqrt(All.cf_a2inv) > cs_ambient) {do_allow_merger = 0;}
+                                else if(fabs(log(DMAX(CellP[i].InternalEnergyPred,MIN_REAL_NUMBER))-lnu_ambient) > SINK_SPAWN_MERGE_MAX_THERMAL_CONTRAST) {do_allow_merger = 0;}
+                            }
+                        }
+#endif
+#ifdef MERGE_SPLIT_LIMIT_KINETIC_DISSIPATION
+                        if(do_allow_merger && is_spawned_i && P[j].Type==0 && P[j].Mass>0) {
+                            if(merge_kinetic_dissipation_fraction(i,j) > MERGE_SPLIT_MAX_KINETIC_DISSIPATION_FRACTION) {do_allow_merger = 0;}
+                        }
+#endif
+#endif
+                        if(j==i || P[j].Mass<=0 || Ptmp[j].flag!=0 || m_eff>=threshold_val) {do_allow_merger = 0;}
+                        if(do_allow_merger) {threshold_val=m_eff; target_for_merger=j;}
                     }
-                    if (target_for_merger >= 0) { /* mark as merging pairs */
+                    if(target_for_merger >= 0) {
+                        double pos_merged[3];
+                        merge_split_merged_position(i,target_for_merger,pos_merged);
+                        for(int k=0; k<3; k++) {pos_merged[k] = (MyDouble)pos_merged[k];}
+                        merge_split_wrap_position(pos_merged);
+                        int lands_on_a_cell = 0;
+                        for(int nn=0; nn<numngb_inbox && !lands_on_a_cell; nn++) {
+                            int k = Ngblist[nn];
+                            if(k<0 || k>=NumPart || k==i || k==target_for_merger || !(P[k].Mass>0)) {continue;}
+                            double dk[3], r2k = 0;
+                            for(int a=0; a<3; a++) {dk[a] = P[k].Pos[a]-pos_merged[a];}
+                            NEAREST_XYZ(dk[0],dk[1],dk[2],-1);
+                            for(int a=0; a<3; a++) {r2k += dk[a]*dk[a];}
+                            if(r2k == 0) {lands_on_a_cell = 1;}
+                        }
+                        if(lands_on_a_cell) {continue;}
+                        for(int k=0; k<3; k++) {Ptmp[i].merged_position[k] = pos_merged[k];}
+                        if(!merged_positions.insert(i).second) {continue;}
                         Ptmp[i].flag = 1; Ptmp[target_for_merger].flag = 3; Ptmp[i].target_index = target_for_merger;
+                        ms_flagged.push_back(i);
                     }
                 }
 
             }
             /* now ask if the particle needs to be split */
-            else if(does_particle_need_to_be_split(i) && (Ptmp[i].flag == 0)) {
-                /* if splitting: do a neighbor loop ON THE SAME DOMAIN to determine the nearest particle (so dont overshoot it) */
+            else if(Ptmp[i].kind == 2) {
+                if(P[i].Type==0 && !((CellP[i].Density>0) && isfinite(CellP[i].Density))) {continue;}
                 startnode=All.MaxPart;
-                numngb_inbox = ngb_treefind_variable_targeted(P[i].Pos,P[i].KernelRadius,-1,&startnode,0,&dummy,&dummy,Pi_BITFLAG); // search for particles of matching type
-                if(numngb_inbox>0)
-                {
-                    target_for_merger = -1;
-                    threshold_val = MAX_REAL_NUMBER;
-                    /* loop over neighbors */
-                    for(n=0; n<numngb_inbox; n++)
-                    {
-                        j = Ngblist[n];
-                        /* make sure we're not taking the same particle */
-                        if((j>=0)&&(j!=i)&&(P[j].Type==P[i].Type) && (P[j].Mass > 0) && (Ptmp[j].flag == 0)) {
-                            double dp[3]; int k; double r2=0;
-                            for(k=0;k<3;k++) {dp[k]=P[i].Pos[k]-P[j].Pos[k];}
-                            NEAREST_XYZ(dp[0],dp[1],dp[2],1);
-                            for(k=0;k<3;k++) {r2+=dp[k]*dp[k];}
-                            if(r2<threshold_val) {threshold_val=r2; target_for_merger=j;} // position-based //
-                        }
-                    }
-                    if (target_for_merger >= 0) {
-                        Ptmp[i].flag = 2; // mark for splitting
-                        Ptmp[i].target_index = target_for_merger;
-                    }
+                numngb_inbox=ngb_treefind_variable_targeted(P[i].Pos,P[i].KernelRadius,-1,&startnode,0,&dummy,&dummy,Pi_BITFLAG);
+                threshold_val=MAX_REAL_NUMBER;
+                for(n=0; n<numngb_inbox; n++) {
+                    j=Ngblist[n];
+                    if(j<0 || j>=NumPart || j==i || P[j].Type!=P[i].Type || !(P[j].Mass>0)) {continue;}
+                    double dp[3], r2=0;
+                    for(int k=0; k<3; k++) {dp[k]=P[i].Pos[k]-P[j].Pos[k];}
+                    NEAREST_XYZ(dp[0],dp[1],dp[2],1);
+                    for(int k=0; k<3; k++) {r2+=dp[k]*dp[k];}
+                    if(r2<threshold_val) {threshold_val=r2;}
+                }
+                if(threshold_val<MAX_REAL_NUMBER && threshold_val>0) {
+                    Ptmp[i].flag=2;
+                    Ptmp[i].r_nearest=sqrt(threshold_val);
+                    ms_flagged.push_back(i);
                 }
             }
         }
@@ -392,13 +558,14 @@ void merge_and_split_particles(void)
 
     // actual merge-splitting loop loop. No tree-walk is allowed below here
     int failed_splits = 0; /* record failed splits to output warning message */
-    for (i = 0; i < NumPart; i++) {
+    for(size_t aa=0; aa<ms_flagged.size(); aa++) {
+        i=ms_flagged[aa];
         if (Ptmp[i].flag == 1) { // merge this particle
             int did_merge = merge_particles_ij(i, Ptmp[i].target_index);
             if(did_merge == 1) {n_particles_merged++;}
         }
         if (Ptmp[i].flag == 2) {
-            int did_split = split_particle_i(i, n_particles_split, Ptmp[i].target_index);
+            int did_split = split_particle_i(i, n_particles_split, Ptmp[i].r_nearest);
             if(did_split == 1) {n_particles_split++; if(P[i].Type==0) {n_particles_gas_split++;}} else {failed_splits++;}
         }
     }
@@ -411,16 +578,19 @@ void merge_and_split_particles(void)
      to be done for any more complicated splitting operations */
     do_box_wrapping();
 #endif
+    merged_positions.clear();
     myfree(Ptmp);
     myfree(Ngblist);
-    MPI_Allreduce(&n_particles_merged, &MPI_n_particles_merged, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
-    MPI_Allreduce(&n_particles_split, &MPI_n_particles_split, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
-    MPI_Allreduce(&n_particles_gas_split, &MPI_n_particles_gas_split, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+    long long local_counts[3] = {n_particles_merged,n_particles_split,n_particles_gas_split}, total_counts[3];
+    MPI_Allreduce(local_counts,total_counts,3,MPI_LONG_LONG,MPI_SUM,MPI_COMM_WORLD);
+    MPI_n_particles_merged=total_counts[0];
+    MPI_n_particles_split=total_counts[1];
+    MPI_n_particles_gas_split=total_counts[2];
     if(ThisTask == 0)
     {
         if(MPI_n_particles_merged > 0 || MPI_n_particles_split > 0)
         {
-            printf("Particle split/merge check: %d particles merged, %d particles split (%d gas) \n", MPI_n_particles_merged,MPI_n_particles_split,MPI_n_particles_gas_split);
+            printf("Particle split/merge check: %lld particles merged, %lld particles split (%lld gas) \n", MPI_n_particles_merged,MPI_n_particles_split,MPI_n_particles_gas_split);
         }
     }
     /* the reduction or increase of n_part by MPI_n_particles_merged will occur in rearrange_particle_sequence, which -must- be called immediately after this routine! */
@@ -437,7 +607,7 @@ void merge_and_split_particles(void)
     so care needs to be taken modifying this so that it's done in a way that is (1) conservative, (2) minimizes perturbations to the
     volumetric quantities of the flow, and (3) doesn't crash the tree or lead to particle 'overlap'
     Modified by Takashi Okamoto on 20/6/2019.  */
-int split_particle_i(int i, int n_particles_split, int i_nearest)
+int split_particle_i(int i, int n_particles_split, double r_near)
 {
     double mass_of_new_particle;
     if( ((P[i].Type==0) && (NumPart + n_particles_split + 1 >= (int)(REDUC_FAC_FOR_MEMORY_IN_DOMAIN*All.MaxPartGas))) || (NumPart + n_particles_split + 1 >= (int)(REDUC_FAC_FOR_MEMORY_IN_DOMAIN*All.MaxPart)) )
@@ -457,10 +627,6 @@ int split_particle_i(int i, int n_particles_split, int i_nearest)
     k=0;
     phi = 2.0*M_PI*get_random_number(i+1+ThisTask); // random from 0 to 2pi //
     cos_theta = 2.0*(get_random_number(i+3+2*ThisTask)-0.5); // random between 1 to -1 //
-    double dp[3], r_near=0; for(k = 0; k < 3; k++) {dp[k] = P[i].Pos[k] - P[i_nearest].Pos[k];}
-    NEAREST_XYZ(dp[0],dp[1],dp[2],1);
-    for(k = 0; k < 3; k++) {r_near += dp[k]*dp[k];}
-    r_near = sqrt(r_near);
     /* set d_r to the Voronoi-optimal daughter offset: d = (V_daughter)^{1/NDIMS}/2 = 2^{-(NDIMS+1)/NDIMS} * dx_eff,
        placing each daughter at its sub-cell centroid. minimizes O(d^2) perturbations to neighbor density estimates
        while maintaining a glass-like configuration. dimension-general: 0.397*dx_eff in 3D, 0.354 in 2D, 0.25 in 1D */
@@ -536,6 +702,10 @@ int split_particle_i(int i, int n_particles_split, int i_nearest)
         /* boost the condition number to be conservative, so we don't trigger madness in the kernel */
         CellP[i].ConditionNumber *= 10.0;
         CellP[j].ConditionNumber = CellP[i].ConditionNumber;
+#ifdef SINK_THERMALFEEDBACK
+        CellP[j].Injected_Sink_Energy = mass_of_new_particle * CellP[i].Injected_Sink_Energy;
+        CellP[i].Injected_Sink_Energy -= CellP[j].Injected_Sink_Energy;
+#endif
 #ifdef MAGNETIC
         /* we evolve the -conserved- VB and Vphi, so this must be partitioned */
         for(k=0;k<3;k++) {
@@ -827,8 +997,8 @@ int merge_particles_ij(int i, int j)
     dm_i += CellP[i].DtMass;
     dm_j += CellP[j].DtMass;
 #endif
-    de_i = P[i].Mass * CellP[i].DtInternalEnergy + dm_i*CellP[i].InternalEnergy;
-    de_j = P[j].Mass * CellP[j].DtInternalEnergy + dm_j*CellP[j].InternalEnergy;
+    de_i = P[i].Mass * CellP[i].DtInternalEnergy + dm_i*CellP[i].InternalEnergyPred;
+    de_j = P[j].Mass * CellP[j].DtInternalEnergy + dm_j*CellP[j].InternalEnergyPred;
     for(k=0;k<3;k++)
     {
         dp_i[k] = P[i].Mass * CellP[i].HydroAccel[k] + dm_i * CellP[i].VelPred[k] / All.cf_atime;
@@ -849,36 +1019,42 @@ int merge_particles_ij(int i, int j)
     CellP[i].dMass = 0;
 #endif
 
-    /* make sure to update the conserved variables correctly: mass and momentum are easy, energy is non-trivial */
-    double egy_old = 0;
-    egy_old += mtot * (wt_j*CellP[j].InternalEnergy + wt_i*CellP[i].InternalEnergy); // internal energy //
-    double pos_new_xyz[3], dp[3];
-    /* for periodic boxes, we need to (arbitrarily) pick one position as our coordinate center. we pick i. then everything defined in
-        position differences relative to i. the final position will be appropriately box-wrapped after these operations are completed */
-    for(k=0;k<3;k++) {dp[k]=P[j].Pos[k]-P[i].Pos[k];}
-    NEAREST_XYZ(dp[0],dp[1],dp[2],-1);
-    for(k=0;k<3;k++) {pos_new_xyz[k] = P[i].Pos[k] + wt_j * dp[k];}
-
-    for(k=0;k<3;k++)
-    {
-        egy_old += mtot*wt_j * 0.5 * P[j].Vel[k]*P[j].Vel[k]*All.cf_a2inv; // kinetic energy (j) //
-        egy_old += mtot*wt_i * 0.5 * P[i].Vel[k]*P[i].Vel[k]*All.cf_a2inv; // kinetic energy (i) //
-        // gravitational energy terms need to be added (including work for moving particles 'together') //
-        // Egrav = m*g*h = m * (-grav_acc) * (position relative to zero point) //
-        egy_old += mtot*wt_j * (P[i].Pos[k]+dp[k] - pos_new_xyz[k])*All.cf_atime * (-P[j].GravAccel[k])*All.cf_a2inv; // work (j) //
-        egy_old += mtot*wt_i * (P[i].Pos[k] - pos_new_xyz[k])*All.cf_atime * (-P[i].GravAccel[k])*All.cf_a2inv; // work (i) //
-#ifdef PMGRID
-        egy_old += mtot*wt_j * (P[i].Pos[k]+dp[k] - pos_new_xyz[k])*All.cf_atime * (-P[j].GravPM[k])*All.cf_a2inv; // work (j) [PMGRID] //
-        egy_old += mtot*wt_i * (P[i].Pos[k] - pos_new_xyz[k])*All.cf_atime * (-P[i].GravPM[k])*All.cf_a2inv; // work (i) [PMGRID] //
-#endif
+    double egy_old = mtot * (wt_j*CellP[j].InternalEnergy + wt_i*CellP[i].InternalEnergy);
+    double egy_old_pred = mtot * (wt_j*CellP[j].InternalEnergyPred + wt_i*CellP[i].InternalEnergyPred);
+    double pos_new_xyz[3];
+    merge_split_merged_position(i,j,pos_new_xyz);
+    for(k=0; k<3; k++) {
+        egy_old += mtot*wt_j * 0.5 * P[j].Vel[k]*P[j].Vel[k]*All.cf_a2inv;
+        egy_old += mtot*wt_i * 0.5 * P[i].Vel[k]*P[i].Vel[k]*All.cf_a2inv;
+        egy_old_pred += mtot*wt_j * 0.5 * CellP[j].VelPred[k]*CellP[j].VelPred[k]*All.cf_a2inv;
+        egy_old_pred += mtot*wt_i * 0.5 * CellP[i].VelPred[k]*CellP[i].VelPred[k]*All.cf_a2inv;
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
-        CellP[j].GravWorkTerm[k] = 0; // since we're accounting for the work above and dont want to accidentally double-count //
+        CellP[j].GravWorkTerm[k] = 0;
 #endif
     }
 
-
     CellP[j].InternalEnergy = wt_j*CellP[j].InternalEnergy + wt_i*CellP[i].InternalEnergy;
     CellP[j].InternalEnergyPred = wt_j*CellP[j].InternalEnergyPred + wt_i*CellP[i].InternalEnergyPred;
+#if (defined(COOLING) && !defined(CHIMES)) || (defined(RADTRANSFER) && defined(RT_CHEM_PHOTOION) && !defined(COOLING))
+    CellP[j].Ne = wt_j*CellP[j].Ne + wt_i*CellP[i].Ne;
+#endif
+#if defined(RADTRANSFER) && defined(RT_CHEM_PHOTOION)
+    CellP[j].HI = wt_j*CellP[j].HI + wt_i*CellP[i].HI;
+    CellP[j].HII = wt_j*CellP[j].HII + wt_i*CellP[i].HII;
+#ifdef RT_CHEM_PHOTOION_HE
+    CellP[j].HeI = wt_j*CellP[j].HeI + wt_i*CellP[i].HeI;
+    CellP[j].HeII = wt_j*CellP[j].HeII + wt_i*CellP[i].HeII;
+    CellP[j].HeIII = wt_j*CellP[j].HeIII + wt_i*CellP[i].HeIII;
+#endif
+#endif
+#ifdef COOL_MOLECFRAC_NONEQM
+    {
+        double f_neutral = DMIN(1.,DMAX(0.,1.-CellP[j].Ne/1.25));
+        double f_H2 = wt_j*CellP[j].MolecularMassFraction + wt_i*CellP[i].MolecularMassFraction;
+        CellP[j].MolecularMassFraction_perNeutralH = (f_neutral>0) ? DMIN(1.,f_H2/f_neutral) : 0;
+        CellP[j].MolecularMassFraction = f_neutral * CellP[j].MolecularMassFraction_perNeutralH;
+    }
+#endif
     double p_old_i[3],p_old_j[3];
     for(k=0;k<3;k++)
     {
@@ -890,6 +1066,9 @@ int merge_particles_ij(int i, int j)
         P[j].Pos[k] = pos_new_xyz[k]; // center-of-mass conserving //
         P[j].Vel[k] = wt_j*P[j].Vel[k] + wt_i*P[i].Vel[k]; // momentum-conserving //
         CellP[j].VelPred[k] = wt_j*CellP[j].VelPred[k] + wt_i*CellP[i].VelPred[k]; // momentum-conserving //
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+        CellP[j].ParticleVel[k] = wt_j*CellP[j].ParticleVel[k] + wt_i*CellP[i].ParticleVel[k];
+#endif
         P[j].GravAccel[k] = wt_j*P[j].GravAccel[k] + wt_i*P[i].GravAccel[k]; // force-conserving //
 #ifdef PMGRID
         P[j].GravPM[k] = wt_j*P[j].GravPM[k] + wt_i*P[i].GravPM[k]; // force-conserving //
@@ -905,7 +1084,7 @@ int merge_particles_ij(int i, int j)
     }
     CellP[j].divB += CellP[i].divB; // CellP[i].divB = CellP[j].divB = 0; /* this is a conserved quantity (volume-integrated) so can simply be added */
 #ifdef DIVBCLEANING_DEDNER
-    CellP[j].Phi += CellP[i].Phi; CellP[j].PhiPred += CellP[i].PhiPred; CellP[j].DtPhi += CellP[i].DtPhi; for(k=0;k<3;k++) {CellP[j].DtB_PhiCorr[k] += CellP[j].DtB_PhiCorr[k];} /* on a merge, can simply add all of these conservative quantities */
+    CellP[j].Phi += CellP[i].Phi; CellP[j].PhiPred += CellP[i].PhiPred; CellP[j].DtPhi += CellP[i].DtPhi; for(k=0;k<3;k++) {CellP[j].DtB_PhiCorr[k] += CellP[i].DtB_PhiCorr[k];} /* on a merge, can simply add all of these conservative quantities */
     //CellP[i].Phi = CellP[i].PhiPred = CellP[i].DtPhi = CellP[j].Phi = CellP[j].PhiPred = CellP[j].DtPhi = 0; for(k=0;k<3;k++) {CellP[i].DtB_PhiCorr[k] = CellP[j].DtB_PhiCorr[k] = 0;} /* zero the time derivatives and cleaning terms: these will be re-calculated self-consistently from the new mesh configuration */
 #endif
 #endif
@@ -915,7 +1094,12 @@ int merge_particles_ij(int i, int j)
     for(k=0;k<3;k++) {egy_new += mtot * 0.5*P[j].Vel[k]*P[j].Vel[k]*All.cf_a2inv;}
     egy_new = (egy_old - egy_new) / mtot; /* this residual needs to be put into the thermal energy */
     if(egy_new < -0.5*CellP[j].InternalEnergy) egy_new = -0.5 * CellP[j].InternalEnergy;
-    //CellP[j].InternalEnergy += egy_new; CellP[j].InternalEnergyPred += egy_new;//test during splits
+    double egy_new_pred = mtot * CellP[j].InternalEnergyPred;
+    for(k=0; k<3; k++) {egy_new_pred += mtot * 0.5 * CellP[j].VelPred[k]*CellP[j].VelPred[k]*All.cf_a2inv;}
+    egy_new_pred = (egy_old_pred - egy_new_pred) / mtot;
+    if(egy_new_pred < -0.5*CellP[j].InternalEnergyPred) {egy_new_pred = -0.5*CellP[j].InternalEnergyPred;}
+    CellP[j].InternalEnergy += egy_new;
+    CellP[j].InternalEnergyPred += egy_new_pred;
     if(CellP[j].InternalEnergyPred<0.5*CellP[j].InternalEnergy) CellP[j].InternalEnergyPred=0.5*CellP[j].InternalEnergy;
 
 
@@ -926,7 +1110,7 @@ int merge_particles_ij(int i, int j)
         CellP[j].HydroAccel[k] = (dp_ij[k] - dm_ij * CellP[j].VelPred[k]/All.cf_atime) / mtot;
         de_ij -= mtot * CellP[j].VelPred[k]/All.cf_atime * CellP[j].HydroAccel[k] + 0.5 * dm_ij * CellP[j].VelPred[k]*CellP[j].VelPred[k]*All.cf_a2inv;
     }
-    CellP[j].DtInternalEnergy = de_ij;
+    CellP[j].DtInternalEnergy = de_ij / mtot;
     // to be conservative adopt the maximum signal velocity and kernel length //
     CellP[j].MaxSignalVel = sqrt(CellP[j].MaxSignalVel*CellP[j].MaxSignalVel + CellP[i].MaxSignalVel*CellP[i].MaxSignalVel); /* need to be conservative */
     P[j].KernelRadius = pow(pow(P[j].KernelRadius,NUMDIMS)+pow(P[i].KernelRadius,NUMDIMS),1.0/NUMDIMS); /* sum the volume of the two particles */
@@ -993,6 +1177,9 @@ int merge_particles_ij(int i, int j)
     }
 #endif
 #endif
+#endif
+#if defined(SINK_THERMALFEEDBACK)
+    CellP[j].Injected_Sink_Energy += CellP[i].Injected_Sink_Energy;
 #endif
 #ifdef COSMIC_RAY_FLUID
 #if defined(CRFLUID_INJECTION_AT_SHOCKS)

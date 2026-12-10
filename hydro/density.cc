@@ -395,7 +395,11 @@ void density_evaluate_extra_physics_gas(struct INPUT_STRUCT_NAME *local, struct 
                 P[j].Sink_Ngb_Flag = 1; // note that this particle is inside of a sink's kernel function
             }
 #endif
-            short int TimeBin_j = P[j].TimeBin; if(TimeBin_j < 0) {TimeBin_j = -TimeBin_j - 1;} // need to make sure we correct for the fact that TimeBin is used as a 'switch' here to determine if a particle is active for iteration, otherwise this gives nonsense!
+            short int TimeBin_j = P[j].TimeBin; if(TimeBin_j < 0) {TimeBin_j = -TimeBin_j - 1;}
+            {
+                const integertime dt_j=GET_PARTICLE_INTEGERTIME(j);
+                if(dt_j>0) {while(TimeBin_j>1 && GET_INTEGERTIME_FROM_TIMEBIN(TimeBin_j)>dt_j) {TimeBin_j--;}}
+            }
             if(out->Sink_TimeBinGasNeighbor > TimeBin_j) {out->Sink_TimeBinGasNeighbor = TimeBin_j;}
 #if defined(SINGLE_STAR_TIMESTEPPING)
             double dr_eff_wtd = Get_Particle_Size(j);

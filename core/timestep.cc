@@ -1281,6 +1281,9 @@ int get_timestep_bin(integertime ti_step)
 #ifdef WAKEUP
 void process_wake_ups(void)
 {
+#ifdef FORCE_EQUAL_TIMESTEPS
+    return;
+#endif
     int i, n, max_time_bin_active, bin, binold, prev, next; long long ntot;
     integertime dt_bin, ti_next_for_bin, ti_next_kick, ti_next_kick_global;
 
@@ -1320,6 +1323,12 @@ void process_wake_ups(void)
     while(((integertime)1 << wakeup_bin_offset) < (integertime)WAKEUP) wakeup_bin_offset++;
 
     if(NeedToWakeupParticles){
+        int local_lowest_occupied_active_bin = TIMEBINS;
+        for(int nb=0; nb<TIMEBINS; nb++) {
+            if(TimeBinActive[nb] && TimeBinCount[nb]>0) {local_lowest_occupied_active_bin=nb; break;}
+        }
+        int lowest_occupied_active_bin = TIMEBINS;
+        MPI_Allreduce(&local_lowest_occupied_active_bin,&lowest_occupied_active_bin,1,MPI_INT,MPI_MIN,MPI_COMM_WORLD);
 	for(i = 0; i < NumPart; i++)
 	{
 	    if(!P[i].wakeup) {continue;}
@@ -1330,24 +1339,45 @@ void process_wake_ups(void)
 	    binold = P[i].TimeBin;
 	    if(TimeBinActive[binold]) {continue;}
 
-	    if(P[i].wakeup > 0) {
-		/* hydro wakeup: target timestep = dt_waker / WAKEUP */
-		int waker_bin = P[i].wakeup - 1;
-		bin = IMAX(0, waker_bin - wakeup_bin_offset);
-	    } else {
-		/* generic wakeup (sinks, merge, etc.): use highest active bin */
-		bin = max_time_bin_active;
-	    }
-	    if(bin > max_time_bin_active) {bin = max_time_bin_active;} /* must be active at next kick */
-	    if(bin >= binold) {bin = binold;} /* don't increase timestep */
+        int waker_bin = -1;
+        if(P[i].wakeup > 0) {
+            waker_bin = P[i].wakeup - 1;
+            bin = IMAX(0,waker_bin-wakeup_bin_offset);
+            if(bin < lowest_occupied_active_bin) {bin=lowest_occupied_active_bin;}
+        } else {
+            bin=max_time_bin_active;
+        }
+#ifndef HYDRO_MESHLESS_FINITE_VOLUME
+        const int hydro_wake_starts_now = (P[i].wakeup>0) && TimeBinActive[bin] && (GET_PARTICLE_INTEGERTIME(i)==GET_INTEGERTIME_FROM_TIMEBIN(binold));
+#else
+        const int hydro_wake_starts_now = 0;
+#endif
+        if(bin>max_time_bin_active && !hydro_wake_starts_now) {bin=max_time_bin_active;}
+        if(bin>=binold) {bin=binold;}
+        else {while(bin>0 && !TimeBinActive[bin]) {bin--;}}
+#ifdef STOP_WHEN_BELOW_MINTIMESTEP
+        if(bin!=binold && P[i].wakeup>0) {
+            double dt_assigned_physical = (double)GET_INTEGERTIME_FROM_TIMEBIN(bin)*All.Timebase_interval;
+            if(dt_assigned_physical < All.MinSizeTimestep) {
+                printf("WAKEUP-MINTIMESTEP Task=%d i=%d ID=%llu binold=%d bin=%d waker_bin=%d dt=%g MinSizeTimestep=%g\n",
+                       ThisTask,i,(unsigned long long)P[i].ID,binold,bin,waker_bin,dt_assigned_physical,All.MinSizeTimestep);
+                fflush(stdout);
+                endrun(889);
+            }
+        }
+#endif
 
 	    if(bin != binold)
 	    {
-		integertime dt_0 = GET_INTEGERTIME_FROM_TIMEBIN(P[i].TimeBin);
-		integertime tstart = P[i].Ti_begstep + dt_0;
-		integertime t_2 = P[i].Ti_current;
-		if(t_2 > tstart) {tstart = t_2;}
-		integertime tend = All.Ti_Current;
+        if(P[i].Ti_current < All.Ti_Current) {drift_particle(i,All.Ti_Current);}
+        integertime tstart=P[i].Ti_begstep+GET_PARTICLE_INTEGERTIME(i);
+        integertime t_2=P[i].Ti_current;
+        if(t_2>tstart) {tstart=t_2;}
+        integertime tend=All.Ti_Current;
+#ifndef HYDRO_MESHLESS_FINITE_VOLUME
+        const integertime old_midpoint=P[i].Ti_begstep+GET_PARTICLE_INTEGERTIME(i)/2;
+        const int new_step_starts_now=(GET_PARTICLE_INTEGERTIME(i)==GET_INTEGERTIME_FROM_TIMEBIN(binold));
+#endif
 
 		TimeBinCount[binold]--;
 		if(P[i].Type == 0) {TimeBinCountGas[binold]--;}
@@ -1375,19 +1405,19 @@ void process_wake_ups(void)
 		TimeBinCount[bin]++;
 		if(P[i].Type == 0) {TimeBinCountGas[bin]++;}
 		P[i].TimeBin = bin;
-        if(TimeBinActive[bin]) {NumForceUpdate++;}
+        NumForceUpdate++;
 		n++;
 
-		/* reverse part of the last second-half kick this particle received
-		   (to correct it back to its new active time) */
-		if(tend < tstart)
-		{
-		    do_the_kick(i, tstart, tend, P[i].Ti_current, 1);
-		    set_predicted_quantities_for_extra_physics(i);
-		}
-		P[i].Ti_begstep = All.Ti_Current;
-		P[i].dt_step = GET_INTEGERTIME_FROM_TIMEBIN(bin);
-		if(P[i].Ti_current < All.Ti_Current) {P[i].Ti_current=All.Ti_Current;}
+#ifndef HYDRO_MESHLESS_FINITE_VOLUME
+        if(new_step_starts_now) {do_the_kick(i,old_midpoint,All.Ti_Current,P[i].Ti_current,1);}
+#endif
+        if(tend<tstart) {set_predicted_quantities_for_extra_physics(i);}
+        P[i].Ti_begstep=All.Ti_Current;
+        P[i].dt_step=GET_INTEGERTIME_FROM_TIMEBIN(bin);
+#ifndef HYDRO_MESHLESS_FINITE_VOLUME
+        if(new_step_starts_now) {do_the_kick(i,P[i].Ti_begstep,P[i].Ti_begstep+GET_PARTICLE_INTEGERTIME(i)/2,P[i].Ti_current,0);}
+        if(new_step_starts_now && P[i].wakeup>0) {P[i].wakeup=0;}
+#endif
 	    }
 	}
     }
